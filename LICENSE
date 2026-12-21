@@ -1,0 +1,75 @@
+Permissive + Radical AI Copyleft License (Version 1.0)
+
+Copyright (c) 2026 Jean-Luc Robitaille (Jeanlr10) and Contributors
+
+Permission is hereby granted, free of charge, to any person or entity obtaining
+a copy of this software, source code, documentation, data, and associated files
+(the "Work"), to deal in the Work without restriction—including without
+limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Work, and to permit persons to whom the
+Work is furnished to do so—subject to the following conditions:
+
+1. Attribution and Notice
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Work.
+
+2. Express Patent Grant (Apache-2.0 Style)
+Subject to the terms and conditions of this License, each contributor hereby
+grants to you a perpetual, worldwide, non-exclusive, no-charge, royalty-free,
+irrevocable (except as stated in this section) patent license to make, have
+made, use, offer to sell, sell, import, and otherwise transfer the Work, where
+such license applies only to those patent claims licensable by such contributor
+that are necessarily infringed by their contribution(s) alone or by combination
+of their contribution(s) with the Work to which such contribution(s) was
+submitted. If you institute patent litigation against any entity (including a
+cross-claim or counterclaim in a lawsuit) alleging that the Work or a
+contribution incorporated within the Work constitutes direct or contributory
+patent infringement, then any patent licenses granted to you under this License
+for that Work shall terminate as of the date such litigation is filed.
+
+3. Radical AI Training Copyleft Condition
+Notwithstanding the permissive rights granted above, if you (or any entity
+acting on your behalf, or any affiliate, contractor, or downstream recipient)
+use the Work—in whole or in part, directly or indirectly, including through
+derived works, extracted representations, or synthetic datasets generated from
+the Work—to train, pre-train, fine-tune, align (including via RLHF or DPO),
+distill, evaluate for parameter optimization, or otherwise develop any machine
+learning or artificial intelligence model (an "AI Model"), you MUST, prior to
+or concurrently with any distribution, commercial use, deployment, or provision
+of access to that AI Model (including via hosted services, APIs, or internal
+commercial operation), publicly release to the general public, free of charge
+and without technical or legal restrictions (other than a license meeting the
+requirements below), AT LEAST ONE of the following:
+
+  (a) The Complete AI Model: the full and unabridged model weights/parameters,
+      architecture definitions, tokenizers, configuration files, and complete
+      inference code sufficient to run, study, modify, and redistribute the AI
+      Model; OR
+
+  (b) The Complete, Unabridged Training Data: the entire, unabridged training
+      corpus and all datasets (including pre-training, fine-tuning, alignment,
+      filtered, processed, and synthetic data) used to train, fine-tune, or
+      develop the AI Model, in a standard, open, machine-readable format.
+
+The Complete AI Model released under (a) or the Complete, Unabridged Training
+Data released under (b) MUST be licensed to the public under this License or a
+substantially similar reciprocal AI copyleft license that imposes equivalent
+public-release obligations on any subsequent AI Model training.
+
+4. Termination
+Any use of the Work for AI Model training or development that fails to comply
+with Section 3 automatically and immediately terminates all rights and licenses
+granted to you under this License.
+
+5. Contributions
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the Work by you shall be licensed under the terms and
+conditions of this License, without any additional terms or conditions.
+
+6. Disclaimer of Warranty and Limitation of Liability
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
