@@ -3,7 +3,7 @@ name = "lexmesh"
 version = "0.1.0"
 edition = "2021"
 description = "Post-quantum, tail-emission, LoRa-friendly ledger with native credit, bonds, fractional equity, one-time NFC/USB vouchers, and Lean 4 formal contracts."
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 blake3 = "1.5"

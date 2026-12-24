@@ -17,14 +17,20 @@ Built in the spirit of ARPANET-style distributed centrality: lightweight enough 
 4. **Native Credit Bureau & Competing Lender Algorithms (`src/lender_bot.rs`)**
    - Loans are first-class ledger objects that automatically build a standardized, portable `CreditHistory` (on-time repayments, late repayments, defaults, and `distinct_lenders` to resist wash-borrowing).
    - Risk assessment is **not** hardcoded into the protocol: independent lender bots (`ConservativeLender`, `YieldSeekerLender`, or custom algorithms) compete to price and fund `LoanRequest`s.
-5. **Tradable Bonds & Fractional Equity (`src/state.rs`)**
+5. **Tradable Bonds, Fractional Equity & Senior-Debt Waterfall (`src/state.rs`)**
    - Active loan claims can be transferred via `TransferBond`, automatically redirecting repayments to the new bondholder.
    - Fractional equity (`1.000000` share = `1,000,000` micro-shares) supports self-custodied transfers and O(1) pull-based pro-rata dividend accumulators.
-6. **Capped One-Time USB / NFC Vouchers (`src/tx.rs`)**
+   - **Enforced senior-debt priority:** `DepositDividend` enforces the `EquityWaterfall-v1` rule directly in ledger consensus—any unpaid active or defaulted senior bonds owed by the equity issuer are paid off first, and only the remaining surplus flows to equity shareholders.
+6. **Capped One-Time USB / NFC Vouchers & Offline Fraud Proofs (`src/tx.rs`, `src/state.rs`)**
    - Mint a portable `voucher.lex` authorization (`max_amount`, `one_time_nonce`, `expiry_height`, ephemeral delegate key).
-   - Unspent change never leaves the issuer's main wallet, and the nonce is permanently burned after a single spend.
-7. **Postage-Paid Certified Mail & Lean 4 Formal Contracts (`contracts/`)**
-   - Wallets anchor bilateral contract hashes on-chain (paying anti-spam postage) referencing pre-proven **Lean 4** contract templates (`StandardLoan.lean`, `EquityWaterfall.lean`, `SpendVoucher.lean`) verified client-side before countersigning.
+   - **Fee-inclusive spending cap:** Both `actual_amount + fee` are strictly bounded by `max_amount` (using checked arithmetic) so a voucher holder cannot drain the issuer's account via inflated fees. Unspent funds never leave the issuer's main wallet, and the nonce is burned after a single on-chain spend.
+   - **Offline double-spend reality & deterrence:** No software-only ledger can prevent a purely offline double-spend of a passive USB file before-the-fact. Safe acceptance requires either (a) online / LoRa-relay confirmation before handing over goods, or (b) a tamper-resistant smartcard/secure element with a hardware monotonic counter. For small-value offline acceptance, LexMesh provides `ReportVoucherDoubleSpend`: submitting two conflicting delegate-signed spends for the same `(issuer, nonce)` cryptographically proves the fraud on-chain and permanently slashes the issuer's credit record.
+7. **Postage-Paid Certified Mail & Lean 4 Formal Contracts (`contracts/`, `src/lean.rs`)**
+   - Wallets anchor bilateral contract hashes on-chain (paying anti-spam postage) referencing pre-proven **Lean 4** contract templates (`StandardLoan-v1`, `EquityWaterfall-v1`, `SpendVoucher-v1`).
+   - On-chain `ContractOffer` rejects any standard template ID whose `doc_hash` does not match the canonical verified Lean 4 source, and `src/lean.rs` provides a local `lake build` verifier hook for client-side checking before countersigning. *(Note: the Lean proofs verify the formal models client-side while the Rust state machine enforces the matching rules in consensus; running an unbounded Lean type-checker inside block consensus would be a DoS vector.)*
+8. **P2P Networking & Independent Block Validation (`src/net.rs`, `src/chain.rs`)**
+   - Full peer block validation (`validate_and_apply_block`): independently checks height, `prev_hash`, BLAKE3 PoW difficulty, `tx_root`, every Falcon-512 signature & state transition, tail-emission reward, and `state_root` before committing atomically.
+   - Real TCP peer sync (`GetHeight`, `GetBlocks`, `PushBlock`, `SubmitTx`) and **LoRa-framed UDP gossip** (200-byte MTU frames with CRC-16 reassembly into the mempool).
 
 ## Quick Start
 
@@ -60,4 +66,4 @@ This mechanically verifies the safety theorems in:
 
 ## License
 
-MIT
+MIT / Apache-2.0 Dual License with Radical AI Copyleft Condition (Version 1.0) — see [LICENSE](LICENSE).

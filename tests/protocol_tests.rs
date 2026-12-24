@@ -1,8 +1,13 @@
-use lexmesh::chain::{Blockchain, TAIL_EMISSION_REWARD};
+use std::thread;
+use std::time::Duration;
+
+use lexmesh::chain::{BlockError, Blockchain, TAIL_EMISSION_REWARD};
 use lexmesh::crypto::{hash_bytes, Keypair};
+use lexmesh::lean::{canonical_template_hash, STANDARD_LOAN_TEMPLATE_ID};
 use lexmesh::lender_bot::{collect_bids, ConservativeLender, LenderAlgorithm, YieldSeekerLender};
 use lexmesh::lora::{fragment, reassemble};
-use lexmesh::state::{LoanStatus, StateError, MIN_CONTRACT_POSTAGE};
+use lexmesh::net::{push_block_to_peer, send_tx_over_lora_udp, sync_from_peer, NetError, PeerNode};
+use lexmesh::state::{LoanStatus, StateError, TxOutcome, MIN_CONTRACT_POSTAGE};
 use lexmesh::tx::{SignedVoucher, Transaction, TxPayload, LEX_UNIT, SHARE_UNIT};
 
 fn setup_funded_chain() -> (Blockchain, Vec<Keypair>) {
@@ -260,15 +265,16 @@ fn fractional_equity_dividends_and_lora_wire_roundtrip() {
     assert_eq!(chain.state.assets.get(&1).unwrap().pending_dividend(2), 7_000_000);
 
     // Contract postage check
+    let valid_hash = canonical_template_hash(STANDARD_LOAN_TEMPLATE_ID).unwrap();
     let low_postage = Transaction::sign_new(
         3,
         0,
         MIN_CONTRACT_POSTAGE - 1,
         TxPayload::ContractOffer {
             recipient: 4,
-            template_id: "StandardLoan-v1".to_string(),
+            template_id: STANDARD_LOAN_TEMPLATE_ID.to_string(),
             params_hash: hash_bytes(b"p"),
-            doc_hash: hash_bytes(b"d"),
+            doc_hash: valid_hash,
         },
         &kps[2],
     );
@@ -276,4 +282,334 @@ fn fractional_equity_dividends_and_lora_wire_roundtrip() {
         chain.state.apply_transaction(&low_postage, 21),
         Err(StateError::PostageTooLow)
     ));
+
+    // Tampered doc_hash for a standard Lean 4 template must be rejected
+    let tampered_template = Transaction::sign_new(
+        3,
+        0,
+        MIN_CONTRACT_POSTAGE,
+        TxPayload::ContractOffer {
+            recipient: 4,
+            template_id: STANDARD_LOAN_TEMPLATE_ID.to_string(),
+            params_hash: hash_bytes(b"p"),
+            doc_hash: hash_bytes(b"tampered lean source"),
+        },
+        &kps[2],
+    );
+    assert!(matches!(
+        chain.state.apply_transaction(&tampered_template, 21),
+        Err(StateError::TemplateHashMismatch(_))
+    ));
+}
+
+#[test]
+fn voucher_fee_cannot_bypass_max_amount_cap() {
+    let (mut chain, kps) = setup_funded_chain();
+    let delegate_kp = Keypair::generate();
+    let cap = 3 * LEX_UNIT;
+
+    let voucher = SignedVoucher::create(
+        2,
+        &kps[1],
+        delegate_kp.public_key_bytes(),
+        cap,
+        77,
+        chain.height() + 50,
+    );
+
+    // Attack: actual_amount is 1 micro-LEX (<= cap), but fee tries to drain issuer's account!
+    let fee_drain_attack = Transaction::sign_new(
+        0,
+        0,
+        cap, // 1 + cap > cap!
+        TxPayload::SpendVoucher {
+            voucher: voucher.clone(),
+            actual_amount: 1,
+            recipient: 3,
+        },
+        &delegate_kp,
+    );
+    assert!(matches!(
+        chain.state.apply_transaction(&fee_drain_attack, chain.height() + 1),
+        Err(StateError::VoucherExceedsCap { .. })
+    ));
+
+    // Valid spend where actual_amount + fee == max_amount succeeds cleanly
+    let exact_cap = Transaction::sign_new(
+        0,
+        0,
+        1_000,
+        TxPayload::SpendVoucher {
+            voucher,
+            actual_amount: cap - 1_000,
+            recipient: 3,
+        },
+        &delegate_kp,
+    );
+    chain
+        .state
+        .apply_transaction(&exact_cap, chain.height() + 1)
+        .unwrap();
+    assert_eq!(chain.state.accounts.get(&2).unwrap().balance, 7 * LEX_UNIT);
+}
+
+#[test]
+fn dividend_waterfall_pays_senior_bondholders_before_shareholders() {
+    let (mut chain, kps) = setup_funded_chain();
+
+    // Account #2 issues equity and transfers 50% to shareholder #4
+    chain.submit_tx(Transaction::sign_new(
+        2,
+        0,
+        0,
+        TxPayload::IssueEquity {
+            symbol: "BONDCO".to_string(),
+            total_shares: 10 * SHARE_UNIT,
+        },
+        &kps[1],
+    ));
+    chain.submit_tx(Transaction::sign_new(
+        2,
+        1,
+        0,
+        TxPayload::TransferEquity {
+            asset_id: 1,
+            to: 4,
+            shares: 5 * SHARE_UNIT,
+        },
+        &kps[1],
+    ));
+
+    // Account #2 takes a 4 LEX senior loan at 10% (total due = 4.4 LEX) funded by #3
+    chain.submit_tx(Transaction::sign_new(
+        2,
+        2,
+        0,
+        TxPayload::LoanRequest {
+            principal: 4 * LEX_UNIT,
+            max_interest_bps: 1000,
+            duration_blocks: 50,
+            contract_id: None,
+        },
+        &kps[1],
+    ));
+    chain.mine_block(1, 20).unwrap();
+
+    chain.submit_tx(Transaction::sign_new(
+        3,
+        0,
+        0,
+        TxPayload::LoanFund {
+            loan_id: 1,
+            interest_bps: 1000,
+        },
+        &kps[2],
+    ));
+    chain.mine_block(1, 21).unwrap();
+
+    // Deposit 2.0 LEX dividend (< 4.4 LEX senior debt): 100% goes to bondholder #3, 0 to shareholders!
+    let bondholder_before = chain.state.accounts.get(&3).unwrap().balance;
+    let outcome1 = chain
+        .state
+        .apply_transaction(
+            &Transaction::sign_new(
+                2,
+                3,
+                0,
+                TxPayload::DepositDividend {
+                    asset_id: 1,
+                    amount: 2 * LEX_UNIT,
+                },
+                &kps[1],
+            ),
+            22,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome1,
+        TxOutcome::DividendDeposited {
+            paid_to_bondholders: 2_000_000,
+            paid_to_shareholders: 0
+        }
+    ));
+    assert_eq!(chain.state.assets.get(&1).unwrap().pending_dividend(4), 0);
+    assert_eq!(
+        chain.state.accounts.get(&3).unwrap().balance,
+        bondholder_before + 2 * LEX_UNIT
+    );
+
+    // Deposit 5.4 LEX more: 2.4 LEX finishes paying off senior bondholder #3,
+    // and the remaining 3.0 LEX flows to equity (so 50% shareholder #4 gets 1.5 LEX).
+    let outcome2 = chain
+        .state
+        .apply_transaction(
+            &Transaction::sign_new(
+                2,
+                4,
+                0,
+                TxPayload::DepositDividend {
+                    asset_id: 1,
+                    amount: 5_400_000,
+                },
+                &kps[1],
+            ),
+            23,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome2,
+        TxOutcome::DividendDeposited {
+            paid_to_bondholders: 2_400_000,
+            paid_to_shareholders: 3_000_000
+        }
+    ));
+    assert_eq!(
+        chain.state.loans.get(&1).unwrap().status,
+        LoanStatus::RepaidOnTime
+    );
+    assert_eq!(
+        chain.state.assets.get(&1).unwrap().pending_dividend(4),
+        1_500_000
+    );
+}
+
+#[test]
+fn offline_voucher_double_spend_fraud_proof_slashes_issuer_reputation() {
+    let (mut chain, kps) = setup_funded_chain();
+    let delegate_kp = Keypair::generate();
+
+    let voucher = SignedVoucher::create(
+        2,
+        &kps[1],
+        delegate_kp.public_key_bytes(),
+        4 * LEX_UNIT,
+        55,
+        chain.height() + 50,
+    );
+
+    // Issuer/holder signs two conflicting offline spends for the SAME voucher nonce 55!
+    let spend_merchant_a = Transaction::sign_new(
+        0,
+        0,
+        0,
+        TxPayload::SpendVoucher {
+            voucher: voucher.clone(),
+            actual_amount: 3 * LEX_UNIT,
+            recipient: 3,
+        },
+        &delegate_kp,
+    );
+    let spend_merchant_b = Transaction::sign_new(
+        0,
+        0,
+        0,
+        TxPayload::SpendVoucher {
+            voucher,
+            actual_amount: 3 * LEX_UNIT,
+            recipient: 4,
+        },
+        &delegate_kp,
+    );
+
+    // Merchant A redeems first on-chain
+    chain
+        .state
+        .apply_transaction(&spend_merchant_a, chain.height() + 1)
+        .unwrap();
+
+    // Merchant B submits cryptographic fraud proof with both conflicting signed txs
+    let fraud_tx = Transaction::sign_new(
+        4,
+        0,
+        0,
+        TxPayload::ReportVoucherDoubleSpend {
+            tx_a: Box::new(spend_merchant_a),
+            tx_b: Box::new(spend_merchant_b),
+        },
+        &kps[3],
+    );
+    let outcome = chain
+        .state
+        .apply_transaction(&fraud_tx, chain.height() + 2)
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        TxOutcome::VoucherDoubleSpendSlashed {
+            issuer: 2,
+            nonce: 55
+        }
+    ));
+    let credit = &chain.state.accounts.get(&2).unwrap().credit;
+    assert_eq!(credit.voucher_fraud_strikes, 1);
+    assert_eq!(credit.loans_defaulted, 1);
+}
+
+#[test]
+fn p2p_tcp_block_validation_and_lora_udp_gossip() {
+    // Node A and Node B start from identical genesis with difficulty 4.
+    let node_a = PeerNode::new(Blockchain::new(4));
+    let node_b = PeerNode::new(Blockchain::new(4));
+
+    let addr_a_tcp = node_a.start_tcp_server("127.0.0.1:0").unwrap();
+    let addr_a_udp = node_a.start_lora_udp_receiver("127.0.0.1:0").unwrap();
+    let addr_b_tcp = node_b.start_tcp_server("127.0.0.1:0").unwrap();
+
+    // Broadcast a Falcon-512 RegisterAccount tx over real LoRa-framed UDP to Node A!
+    let miner_kp = Keypair::generate();
+    let reg_tx = Transaction::sign_new(
+        0,
+        0,
+        0,
+        TxPayload::RegisterAccount {
+            pubkey: miner_kp.public_key_bytes(),
+        },
+        &miner_kp,
+    );
+    let sent_frames = send_tx_over_lora_udp(addr_a_udp, &reg_tx).unwrap();
+    assert!(sent_frames >= 5);
+
+    // Wait briefly for UDP frames to be reassembled into Node A's mempool
+    for _ in 0..50 {
+        if !node_a.chain.lock().unwrap().mempool.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(node_a.chain.lock().unwrap().mempool.len(), 1);
+
+    // Node A mines Block #1 and pushes it to Node B over TCP
+    let (block1, _) = node_a.chain.lock().unwrap().mine_block(1, 100).unwrap();
+    let accepted_height = push_block_to_peer(addr_b_tcp, &block1).unwrap();
+    assert_eq!(accepted_height, 1);
+    assert_eq!(node_b.chain.lock().unwrap().height(), 1);
+    assert_eq!(
+        node_b.chain.lock().unwrap().state.state_root(),
+        node_a.chain.lock().unwrap().state.state_root()
+    );
+
+    // Node A mines Block #2; Node B syncs via GetBlocks TCP RPC
+    let (_block2, _) = node_a.chain.lock().unwrap().mine_block(1, 101).unwrap();
+    let synced = sync_from_peer(addr_a_tcp, &mut node_b.chain.lock().unwrap()).unwrap();
+    assert_eq!(synced, 1);
+    assert_eq!(node_b.chain.lock().unwrap().height(), 2);
+
+    // Tampered block (forged state_root) pushed to Node B MUST be rejected!
+    let (mut bad_block, _) = node_a.chain.lock().unwrap().mine_block(1, 102).unwrap();
+    bad_block.header.state_root[0] ^= 0xFF;
+    // Re-mine PoW so only state_root is invalid
+    while !bad_block.header.meets_difficulty() {
+        bad_block.header.nonce = bad_block.header.nonce.wrapping_add(1);
+    }
+    let err = push_block_to_peer(addr_b_tcp, &bad_block).unwrap_err();
+    assert!(matches!(err, NetError::PeerRejected(_)));
+    assert_eq!(node_b.chain.lock().unwrap().height(), 2);
+
+    // Direct validation check confirms exact BlockError::StateRootMismatch
+    let direct_err = node_b
+        .chain
+        .lock()
+        .unwrap()
+        .validate_and_apply_block(&bad_block)
+        .unwrap_err();
+    assert!(matches!(direct_err, BlockError::StateRootMismatch));
 }

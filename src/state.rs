@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::crypto::{hash_bytes, verify_signature, CryptoError, Hash256, PublicKeyBytes};
+use crate::lean::check_template_integrity;
 use crate::tx::{AccountId, Amount, ShareUnits, Transaction, TxPayload};
 
 /// Scaling factor for O(1) fractional dividend accumulator math.
@@ -57,6 +58,10 @@ pub enum StateError {
     PostageTooLow,
     #[error("borrower cannot fund their own loan (anti-wash-borrowing)")]
     SelfFundingNotAllowed,
+    #[error("contract template '{0}' doc_hash does not match verified Lean 4 source")]
+    TemplateHashMismatch(String),
+    #[error("invalid voucher double-spend fraud proof: {0}")]
+    InvalidFraudProof(&'static str),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -64,6 +69,7 @@ pub struct CreditHistory {
     pub loans_repaid_on_time: u32,
     pub loans_repaid_late: u32,
     pub loans_defaulted: u32,
+    pub voucher_fraud_strikes: u32,
     pub total_borrowed: Amount,
     pub total_repaid: Amount,
     /// Distinct independent lenders who funded this account (helps lender bots
@@ -170,9 +176,13 @@ pub enum TxOutcome {
     BondTransferred { loan_id: u64, new_holder: AccountId },
     EquityIssued(u64),
     EquityTransferred,
-    DividendDeposited,
+    DividendDeposited {
+        paid_to_bondholders: Amount,
+        paid_to_shareholders: Amount,
+    },
     DividendClaimed(Amount),
     VoucherSpent { issuer: AccountId, amount: Amount },
+    VoucherDoubleSpendSlashed { issuer: AccountId, nonce: u64 },
     ContractOffered(u64),
     ContractCountersigned(u64),
 }
@@ -188,6 +198,7 @@ pub struct LedgerState {
     pub assets: BTreeMap<u64, EquityAsset>,
     pub contracts: BTreeMap<u64, ContractRecord>,
     pub used_voucher_nonces: BTreeSet<(AccountId, u64)>,
+    pub reported_voucher_frauds: BTreeSet<(AccountId, u64)>,
 }
 
 impl LedgerState {
@@ -271,9 +282,15 @@ impl LedgerState {
                         current: current_height,
                     });
                 }
-                if *actual_amount > voucher.auth.max_amount {
+                let total_debit = actual_amount
+                    .checked_add(tx.fee)
+                    .ok_or(StateError::VoucherExceedsCap {
+                        actual: Amount::MAX,
+                        max: voucher.auth.max_amount,
+                    })?;
+                if total_debit > voucher.auth.max_amount {
                     return Err(StateError::VoucherExceedsCap {
-                        actual: *actual_amount,
+                        actual: total_debit,
                         max: voucher.auth.max_amount,
                     });
                 }
@@ -305,7 +322,6 @@ impl LedgerState {
                     return Err(StateError::UnknownAccount(*recipient));
                 }
 
-                let total_debit = actual_amount.saturating_add(tx.fee);
                 self.debit_balance(voucher.auth.issuer, total_debit)?;
                 self.credit_balance(*recipient, *actual_amount)?;
                 self.used_voucher_nonces.insert(nonce_key);
@@ -617,17 +633,88 @@ impl LedgerState {
                 if *amount == 0 {
                     return Err(StateError::ZeroAmount);
                 }
-                next_state.debit_balance(tx.sender, *amount)?;
-                let asset = next_state
+                let issuer = next_state
                     .assets
-                    .get_mut(asset_id)
-                    .ok_or(StateError::AssetNotFound(*asset_id))?;
-                let delta = (*amount as u128)
-                    .saturating_mul(DIVIDEND_SCALE)
-                    / (asset.total_shares as u128);
-                asset.dividend_per_share_scaled =
-                    asset.dividend_per_share_scaled.saturating_add(delta);
-                TxOutcome::DividendDeposited
+                    .get(asset_id)
+                    .ok_or(StateError::AssetNotFound(*asset_id))?
+                    .issuer;
+                next_state.debit_balance(tx.sender, *amount)?;
+
+                // Enforce EquityWaterfall-v1 strictly in consensus:
+                // Pay all unpaid senior bondholders of the equity issuer BEFORE
+                // any surplus flows to equity shareholders.
+                let mut remaining_revenue = *amount;
+                let mut paid_to_bondholders: Amount = 0;
+
+                let senior_loan_ids: Vec<u64> = next_state
+                    .loans
+                    .iter()
+                    .filter(|(_, loan)| {
+                        loan.borrower == issuer
+                            && matches!(loan.status, LoanStatus::Active | LoanStatus::Defaulted)
+                            && loan.total_due > loan.repaid
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+
+                for lid in senior_loan_ids {
+                    if remaining_revenue == 0 {
+                        break;
+                    }
+                    let (bondholder, owed, due_height) = {
+                        let loan = next_state.loans.get(&lid).unwrap();
+                        let bh = match loan.bondholder {
+                            Some(bh) => bh,
+                            None => continue,
+                        };
+                        (
+                            bh,
+                            loan.total_due.saturating_sub(loan.repaid),
+                            loan.due_height.unwrap_or(0),
+                        )
+                    };
+                    let pay = remaining_revenue.min(owed);
+                    if pay == 0 {
+                        continue;
+                    }
+                    next_state.credit_balance(bondholder, pay)?;
+                    remaining_revenue -= pay;
+                    paid_to_bondholders = paid_to_bondholders.saturating_add(pay);
+
+                    let loan = next_state.loans.get_mut(&lid).unwrap();
+                    loan.repaid = loan.repaid.saturating_add(pay);
+                    let borrower_acc = next_state.accounts.get_mut(&issuer).unwrap();
+                    borrower_acc.credit.total_repaid =
+                        borrower_acc.credit.total_repaid.saturating_add(pay);
+
+                    if loan.repaid >= loan.total_due && loan.status == LoanStatus::Active {
+                        if current_height <= due_height {
+                            loan.status = LoanStatus::RepaidOnTime;
+                            borrower_acc.credit.loans_repaid_on_time += 1;
+                        } else {
+                            loan.status = LoanStatus::RepaidLate;
+                            borrower_acc.credit.loans_repaid_late += 1;
+                        }
+                    }
+                }
+
+                let paid_to_shareholders = remaining_revenue;
+                if paid_to_shareholders > 0 {
+                    let asset = next_state
+                        .assets
+                        .get_mut(asset_id)
+                        .ok_or(StateError::AssetNotFound(*asset_id))?;
+                    let delta = (paid_to_shareholders as u128)
+                        .saturating_mul(DIVIDEND_SCALE)
+                        / (asset.total_shares as u128);
+                    asset.dividend_per_share_scaled =
+                        asset.dividend_per_share_scaled.saturating_add(delta);
+                }
+
+                TxOutcome::DividendDeposited {
+                    paid_to_bondholders,
+                    paid_to_shareholders,
+                }
             }
 
             TxPayload::ClaimDividend { asset_id } => {
@@ -654,6 +741,9 @@ impl LedgerState {
             } => {
                 if tx.fee < MIN_CONTRACT_POSTAGE {
                     return Err(StateError::PostageTooLow);
+                }
+                if check_template_integrity(template_id, doc_hash).is_err() {
+                    return Err(StateError::TemplateHashMismatch(template_id.clone()));
                 }
                 if !next_state.accounts.contains_key(recipient) {
                     return Err(StateError::UnknownAccount(*recipient));
@@ -689,6 +779,67 @@ impl LedgerState {
                 }
                 contract.countersigned_height = Some(current_height);
                 TxOutcome::ContractCountersigned(*contract_id)
+            }
+
+            TxPayload::ReportVoucherDoubleSpend { tx_a, tx_b } => {
+                if tx_a.tx_hash() == tx_b.tx_hash() {
+                    return Err(StateError::InvalidFraudProof(
+                        "both transactions are identical",
+                    ));
+                }
+                let (v_a, v_b) = match (&tx_a.payload, &tx_b.payload) {
+                    (
+                        TxPayload::SpendVoucher { voucher: va, .. },
+                        TxPayload::SpendVoucher { voucher: vb, .. },
+                    ) => (va, vb),
+                    _ => {
+                        return Err(StateError::InvalidFraudProof(
+                            "both proofs must be SpendVoucher transactions",
+                        ));
+                    }
+                };
+                if v_a.auth.issuer != v_b.auth.issuer || v_a.auth.nonce != v_b.auth.nonce {
+                    return Err(StateError::InvalidFraudProof(
+                        "vouchers do not share the same (issuer, nonce)",
+                    ));
+                }
+                let key = (v_a.auth.issuer, v_a.auth.nonce);
+                if next_state.reported_voucher_frauds.contains(&key) {
+                    return Err(StateError::InvalidFraudProof(
+                        "double-spend for this voucher nonce was already reported",
+                    ));
+                }
+
+                // Verify issuer's Falcon-512 signature on both vouchers AND delegate's
+                // Falcon-512 signature on both conflicting SpendVoucher transactions.
+                let issuer_pk = next_state
+                    .accounts
+                    .get(&v_a.auth.issuer)
+                    .ok_or(StateError::UnknownAccount(v_a.auth.issuer))?
+                    .pubkey
+                    .clone();
+                verify_signature(&v_a.auth.signing_bytes(), &v_a.issuer_sig, &issuer_pk)?;
+                verify_signature(&v_b.auth.signing_bytes(), &v_b.issuer_sig, &issuer_pk)?;
+                verify_signature(
+                    &tx_a.signing_bytes(),
+                    &tx_a.signature,
+                    &v_a.auth.delegate_pubkey,
+                )?;
+                verify_signature(
+                    &tx_b.signing_bytes(),
+                    &tx_b.signature,
+                    &v_b.auth.delegate_pubkey,
+                )?;
+
+                next_state.reported_voucher_frauds.insert(key);
+                let issuer_acc = next_state.accounts.get_mut(&v_a.auth.issuer).unwrap();
+                issuer_acc.credit.voucher_fraud_strikes += 1;
+                issuer_acc.credit.loans_defaulted += 1;
+
+                TxOutcome::VoucherDoubleSpendSlashed {
+                    issuer: v_a.auth.issuer,
+                    nonce: v_a.auth.nonce,
+                }
             }
 
             TxPayload::RegisterAccount { .. } | TxPayload::SpendVoucher { .. } => unreachable!(),

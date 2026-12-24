@@ -140,12 +140,20 @@ pub enum TxPayload {
     /// Pull-based pro-rata dividend claim for fractional shareholders.
     ClaimDividend { asset_id: u64 },
 
-    /// Redeems a capped, one-time-use USB/NFC spend voucher for <= max_amount.
+    /// Redeems a capped, one-time-use USB/NFC spend voucher for `actual_amount + fee <= max_amount`.
     /// Signed by the voucher's ephemeral delegate key; unspent change stays in issuer's wallet.
     SpendVoucher {
         voucher: SignedVoucher,
         actual_amount: Amount,
         recipient: AccountId,
+    },
+
+    /// Cryptographic fraud proof for offline voucher double-spending: submits two distinct
+    /// delegate-signed `SpendVoucher` transactions sharing the same `(issuer, nonce)`,
+    /// permanently recording a fraud strike on the issuer's on-chain credit history.
+    ReportVoucherDoubleSpend {
+        tx_a: Box<Transaction>,
+        tx_b: Box<Transaction>,
     },
 
     /// Postage-paid certified mail: anchors the hash of a Lean-formalized contract

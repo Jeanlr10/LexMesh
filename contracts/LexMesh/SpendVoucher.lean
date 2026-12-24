@@ -2,7 +2,8 @@
 # LexMesh Capped One-Time USB/NFC Spend Voucher (Template: `SpendVoucher-v1`)
 
 Formalizes a delegated, single-use bearer payment authorization with a strict
-maximum spending limit and expiration block height.
+maximum spending limit (covering BOTH `actualAmount` AND `fee`) and expiration
+block height.
 -/
 
 namespace LexMesh.SpendVoucher
@@ -14,21 +15,21 @@ structure VoucherState where
   spent        : Bool
   deriving Repr
 
-def spendVoucher (v : VoucherState) (actualAmount currentHeight : Nat) :
+def spendVoucher (v : VoucherState) (actualAmount fee currentHeight : Nat) :
     Option (VoucherState × Nat) :=
   if v.spent then
     none
   else if currentHeight > v.expiryHeight then
     none
-  else if actualAmount = 0 ∨ actualAmount > v.maxAmount then
+  else if actualAmount = 0 ∨ actualAmount + fee > v.maxAmount then
     none
   else
-    some ({ v with spent := true }, actualAmount)
+    some ({ v with spent := true }, actualAmount + fee)
 
-/-- Safety Theorem 1: Any accepted voucher spend strictly obeys `maxAmount`. -/
-theorem spend_respects_cap (v v' : VoucherState) (amt height paid : Nat)
-    (h : spendVoucher v amt height = some (v', paid)) :
-    paid ≤ v.maxAmount := by
+/-- Safety Theorem 1: Total debit (`actualAmount + fee`) strictly obeys `maxAmount`. -/
+theorem spend_respects_cap (v v' : VoucherState) (amt fee height totalDebit : Nat)
+    (h : spendVoucher v amt fee height = some (v', totalDebit)) :
+    totalDebit ≤ v.maxAmount := by
   unfold spendVoucher at h
   split at h
   · cases h
@@ -37,13 +38,13 @@ theorem spend_respects_cap (v v' : VoucherState) (amt height paid : Nat)
     · split at h
       · cases h
       · injection h with h_eq
-        have h_paid : amt = paid := congrArg Prod.snd h_eq
+        have h_debit : amt + fee = totalDebit := congrArg Prod.snd h_eq
         omega
 
-/-- Safety Theorem 2: Double-spending a voucher is impossible once redeemed. -/
-theorem spend_is_one_time (v v' : VoucherState) (amt1 amt2 h1 h2 paid : Nat)
-    (h : spendVoucher v amt1 h1 = some (v', paid)) :
-    spendVoucher v' amt2 h2 = none := by
+/-- Safety Theorem 2: Double-spending a voucher is impossible once redeemed on-chain. -/
+theorem spend_is_one_time (v v' : VoucherState) (amt1 fee1 amt2 fee2 h1 h2 totalDebit : Nat)
+    (h : spendVoucher v amt1 fee1 h1 = some (v', totalDebit)) :
+    spendVoucher v' amt2 fee2 h2 = none := by
   unfold spendVoucher at h
   split at h
   · cases h
